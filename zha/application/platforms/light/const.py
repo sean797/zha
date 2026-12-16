@@ -7,6 +7,11 @@ from zigpy.profiles import zha, zll
 from zigpy.zcl.clusters.general import Identify
 
 DEFAULT_ON_OFF_TRANSITION = 1  # most bulbs default to a 1-second turn on/off transition
+# A group turn-on is not acknowledged, and members are assumed on immediately.
+# Wait this long, then read members that were off and unicast the turn-on to
+# any that are still off. Long enough for a bulb that received the broadcast
+# to report on, short enough to repair one that missed it.
+GROUP_MEMBER_ON_CONFIRM_DELAY = 0.75
 DEFAULT_EXTRA_TRANSITION_DELAY_SHORT = 0.5
 DEFAULT_EXTRA_TRANSITION_DELAY_LONG = 2.0
 DEFAULT_LONG_TRANSITION_TIME = 10

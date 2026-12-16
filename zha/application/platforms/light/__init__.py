@@ -65,6 +65,7 @@ from zha.application.platforms.light.const import (
     EFFECT_COLORLOOP,
     EFFECT_OFF,
     FLASH_EFFECTS,
+    GROUP_MEMBER_ON_CONFIRM_DELAY,
     LIGHT_PROFILE_DEVICE_TYPES,
     ColorMode,
     FlashMode,
@@ -1367,6 +1368,12 @@ class LightGroup(BaseSharedLight, GroupEntity):
         self._color_cluster = group.zigpy_group.endpoint[Color.cluster_id]
         self._identify_cluster = group.zigpy_group.endpoint[Identify.cluster_id]
         self._members_changed_during_transition: bool = False
+        self._member_on_confirm_handle: asyncio.TimerHandle | None = None
+        self._member_on_confirm_generation = 0
+        self._member_on_confirm_args: (
+            tuple[int, tuple[str, ...], dict[str, Any]] | None
+        ) = None
+        self._member_on_confirm_task: asyncio.Task[None] | None = None
 
         self._debounced_member_refresh: Debouncer | None = Debouncer(
             self.group.gateway,
@@ -1440,21 +1447,29 @@ class LightGroup(BaseSharedLight, GroupEntity):
 
     async def on_remove(self) -> None:
         """Cancel tasks this entity owns."""
+        self._async_cancel_member_on_confirm()
         await super().on_remove()
         if self._debounced_member_refresh:
             self._debounced_member_refresh.async_cancel()
 
     async def async_turn_on(self, **kwargs: Any) -> None:
         """Turn the entity on."""
+        was_off = not self.is_on
+        off_member_ids = self._off_member_ids() if was_off else ()
         # "off with transition" and "off brightness" will get overridden when
         # turning on the group, but they are needed for setting the assumed
         # member state correctly, so save them here
         off_brightness = self._off_brightness if self._off_with_transition else None
+        self._async_cancel_member_on_confirm()
         await super().async_turn_on(**kwargs)
         if self._zha_config_group_members_assume_state:
             self._make_members_assume_group_state(
                 state=True, off_brightness=off_brightness, **kwargs
             )
+        # The group command is not acknowledged. If a member misses it, Home
+        # Assistant already shows that member as on and will not send it again.
+        if was_off and self.is_on and off_member_ids:
+            self._async_schedule_member_on_confirm(off_member_ids, kwargs)
         if self.is_transitioning:  # when transitioning, state is refreshed at the end
             return
         if self._debounced_member_refresh:
@@ -1462,6 +1477,7 @@ class LightGroup(BaseSharedLight, GroupEntity):
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         """Turn the entity off."""
+        self._async_cancel_member_on_confirm()
         await super().async_turn_off(**kwargs)
         if self._zha_config_group_members_assume_state:
             self._make_members_assume_group_state(state=False, **kwargs)
@@ -1469,6 +1485,146 @@ class LightGroup(BaseSharedLight, GroupEntity):
             return
         if self._debounced_member_refresh:
             await self._debounced_member_refresh.async_call()
+
+    def _off_member_ids(self) -> tuple[str, ...]:
+        """Return members that are off and can be confirmed after a group turn on."""
+        return tuple(
+            entity.unique_id
+            for entity in self.group.get_platform_entities(self.PLATFORM)
+            if isinstance(entity, Light) and entity.available and not entity.is_on
+        )
+
+    def _light_member(self, unique_id: str) -> Light | None:
+        """Return the light member with this unique id."""
+        for entity in self.group.get_platform_entities(self.PLATFORM):
+            if entity.unique_id == unique_id and isinstance(entity, Light):
+                return entity
+        return None
+
+    def _async_cancel_member_on_confirm(self) -> None:
+        """Cancel a pending check for members that stayed off."""
+        self._member_on_confirm_generation += 1
+        self._member_on_confirm_args = None
+        handle = self._member_on_confirm_handle
+        self._member_on_confirm_handle = None
+        if handle is not None:
+            handle.cancel()
+            with contextlib.suppress(ValueError):
+                self._tracked_handles.remove(handle)
+        task = self._member_on_confirm_task
+        if task is not None and not task.done():
+            task.cancel()
+
+    def _async_schedule_member_on_confirm(
+        self, member_ids: tuple[str, ...], kwargs: dict[str, Any]
+    ) -> None:
+        """Schedule a unicast turn-on for members that miss the group broadcast."""
+        self._member_on_confirm_generation += 1
+        generation = self._member_on_confirm_generation
+        turn_on_kwargs: dict[str, Any] = {}
+        for key in ("transition", "brightness", "color_temp", "xy_color"):
+            if kwargs.get(key) is not None:
+                turn_on_kwargs[key] = kwargs[key]
+        if (
+            "brightness" not in turn_on_kwargs
+            and "transition" in turn_on_kwargs
+            and self._brightness
+        ):
+            # The group command already chose a level. Commanding the member
+            # on its own can otherwise fall back to brightness 1, which does
+            # not turn the bulb on.
+            turn_on_kwargs["brightness"] = self._brightness
+        self._member_on_confirm_args = (generation, member_ids, turn_on_kwargs)
+        handle = asyncio.get_running_loop().call_later(
+            GROUP_MEMBER_ON_CONFIRM_DELAY,
+            self._start_member_on_confirm,
+        )
+        self._member_on_confirm_handle = handle
+        self._tracked_handles.append(handle)
+
+    def _start_member_on_confirm(self) -> None:
+        """Start the member confirm task when its delay elapses."""
+        handle = self._member_on_confirm_handle
+        self._member_on_confirm_handle = None
+        if handle is not None:
+            with contextlib.suppress(ValueError):
+                self._tracked_handles.remove(handle)
+        args = self._member_on_confirm_args
+        if args is None:
+            return
+        generation, member_ids, turn_on_kwargs = args
+        if generation != self._member_on_confirm_generation or not self.is_on:
+            return
+        task = self.group.gateway.async_create_task(
+            self._async_confirm_members_still_off(
+                generation, member_ids, turn_on_kwargs
+            ),
+            "zha.light-group-confirm-on",
+        )
+        self._member_on_confirm_task = task
+        self._tracked_tasks.append(task)
+        task.add_done_callback(self._async_discard_member_on_confirm_task)
+
+    def _async_discard_member_on_confirm_task(self, task: asyncio.Task[None]) -> None:
+        """Drop a finished member confirm task."""
+        if self._member_on_confirm_task is task:
+            self._member_on_confirm_task = None
+        with contextlib.suppress(ValueError):
+            self._tracked_tasks.remove(task)
+
+    def _confirm_still_current(self, generation: int) -> bool:
+        """Return False when the group was turned off or commanded again."""
+        return generation == self._member_on_confirm_generation and self.is_on
+
+    async def _async_confirm_members_still_off(
+        self,
+        generation: int,
+        member_ids: tuple[str, ...],
+        turn_on_kwargs: dict[str, Any],
+    ) -> None:
+        """Read members that were off and unicast the turn-on if they still are."""
+        if not self._confirm_still_current(generation):
+            return
+        for unique_id in member_ids:
+            if not self._confirm_still_current(generation):
+                return
+            await self._async_turn_on_member_if_still_off(
+                unique_id, generation, turn_on_kwargs
+            )
+
+    async def _async_turn_on_member_if_still_off(
+        self,
+        unique_id: str,
+        generation: int,
+        turn_on_kwargs: dict[str, Any],
+    ) -> None:
+        """Unicast a turn-on if this member's device is still off."""
+        member = self._light_member(unique_id)
+        if member is None or not member.available or member._on_off_cluster is None:
+            return
+        results = await safe_read(
+            member._on_off_cluster,
+            [OnOff.AttributeDefs.on_off.name],
+            allow_cache=False,
+            only_cache=False,
+        )
+        if not self._confirm_still_current(generation):
+            return
+        on_off = results.get(OnOff.AttributeDefs.on_off.name)
+        if on_off is None or bool(on_off):
+            return
+        self.debug(
+            "Group member %s is still off after the group turn on; sending a unicast",
+            unique_id,
+        )
+        group_transitioning = self.is_transitioning
+        try:
+            await member.async_turn_on(**turn_on_kwargs)
+        except Exception:  # pylint: disable=broad-except
+            self.debug("Unicast turn on failed for %s", unique_id, exc_info=True)
+        finally:
+            if group_transitioning and self.is_transitioning:
+                member.transition_on()
 
     def on_members_changed(self) -> None:
         """Recompute the state after members were added to or removed from the group.

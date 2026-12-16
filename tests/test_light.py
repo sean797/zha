@@ -2752,3 +2752,102 @@ async def test_group_member_change_recomputes_member_capabilities(
     assert get_group_entity(zha_group, platform=Platform.LIGHT) is entity
     assert entity._GROUP_SUPPORTS_EXECUTE_IF_OFF is True
     assert entity._DEFAULT_MIN_TRANSITION_TIME == 0
+
+
+@patch(
+    "zha.application.platforms.light.GROUP_MEMBER_ON_CONFIRM_DELAY",
+    0.05,
+)
+async def test_group_turn_on_unicasts_members_still_off(
+    zha_gateway: Gateway,
+) -> None:
+    """Test a missed group turn-on is repaired with a unicast.
+
+    Group commands are not acknowledged, and members are assumed on, so a
+    broadcast that a bulb misses leaves it off with nothing to resend it.
+    Members that were off are read, and only a member that is still off gets
+    the turn-on again, at the level the group commanded. Turning the group off
+    before that check runs cancels it.
+    """
+
+    coordinator = await coordinator_mock(zha_gateway)
+    device_light_1 = await device_light_1_mock(zha_gateway)
+    device_light_2 = await device_light_2_mock(zha_gateway)
+
+    zha_gateway.coordinator_zha_device = coordinator
+    coordinator._zha_gateway = zha_gateway
+    device_light_1._zha_gateway = zha_gateway
+    device_light_2._zha_gateway = zha_gateway
+
+    members = [
+        GroupMemberReference(ieee=device_light_1.ieee, endpoint_id=1),
+        GroupMemberReference(ieee=device_light_2.ieee, endpoint_id=1),
+    ]
+    zha_group: Group = await zha_gateway.async_create_zigpy_group("Test Group", members)
+    await zha_gateway.async_block_till_done()
+
+    entity: GroupEntity = get_group_entity(zha_group, platform=Platform.LIGHT)
+    member_2 = get_entity(device_light_2, platform=Platform.LIGHT)
+    # Left alone, this member would turn on at brightness 1.
+    member_2._brightness = 1
+
+    dev1_on_off = device_light_1.device.endpoints[1].on_off
+    dev2_on_off = device_light_2.device.endpoints[1].on_off
+    dev1_on_off.read_attributes.return_value = ({"on_off": 1}, {})
+    dev2_on_off.read_attributes.return_value = ({"on_off": 0}, {})
+    dev1_on_off.read_attributes.reset_mock()
+    dev2_on_off.read_attributes.reset_mock()
+
+    success = [sentinel.data, zcl_f.Status.SUCCESS]
+    group_level = zha_group.endpoint[general.LevelControl.cluster_id]
+    member_1_level = device_light_1.device.endpoints[1].level
+    member_2_level = device_light_2.device.endpoints[1].level
+    group_level.request = AsyncMock(return_value=success)
+    member_1_level.request = AsyncMock(return_value=success)
+    member_2_level.request = AsyncMock(return_value=success)
+    dev1_on_off.request = AsyncMock(return_value=success)
+    dev2_on_off.request = AsyncMock(return_value=success)
+    zha_group.endpoint[general.OnOff.cluster_id].request = AsyncMock(
+        return_value=success
+    )
+
+    await entity.async_turn_on(transition=0.5)
+    await zha_gateway.async_block_till_done()
+    assert group_level.request.call_count == 1
+    assert member_1_level.request.call_count == 0
+    assert member_2_level.request.call_count == 0
+
+    await asyncio.sleep(0.2)
+    await zha_gateway.async_block_till_done()
+
+    assert dev1_on_off.read_attributes.await_count == 1
+    assert dev2_on_off.read_attributes.await_count == 1
+    assert group_level.request.call_count == 1
+    assert member_1_level.request.call_count == 0
+    assert member_2_level.request.call_count == 1
+    move_to_level_with_on_off = member_2_level.commands_by_name[
+        "move_to_level_with_on_off"
+    ].id
+    assert member_2_level.request.call_args.args[1] == move_to_level_with_on_off
+    assert member_2_level.request.call_args.kwargs["level"] == 254
+    assert member_2_level.request.call_args.kwargs["transition_time"] == 5
+    assert member_2_level.request.call_args.kwargs["expect_reply"] is True
+
+    group_level.request.reset_mock()
+    member_1_level.request.reset_mock()
+    member_2_level.request.reset_mock()
+    await entity.async_turn_off()
+    await zha_gateway.async_block_till_done()
+
+    await entity.async_turn_on(transition=0.5)
+    await zha_gateway.async_block_till_done()
+    assert group_level.request.call_count == 1
+    assert member_2_level.request.call_count == 0
+    await entity.async_turn_off()
+    await zha_gateway.async_block_till_done()
+    group_level.request.reset_mock()
+    member_2_level.request.reset_mock()
+    await asyncio.sleep(0.2)
+    await zha_gateway.async_block_till_done()
+    assert group_level.request.call_count == 0
+    assert member_2_level.request.call_count == 0
